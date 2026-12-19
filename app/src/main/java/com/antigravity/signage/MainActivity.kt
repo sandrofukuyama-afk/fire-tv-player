@@ -1,8 +1,11 @@
 package com.antigravity.signage
 
 import android.annotation.SuppressLint
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.content.Context
 import android.content.pm.ApplicationInfo
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -13,6 +16,7 @@ import android.view.WindowManager
 import android.webkit.*
 import android.widget.ProgressBar
 import android.widget.TextView
+import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AppCompatActivity
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
@@ -22,6 +26,13 @@ import org.json.JSONObject
 import java.io.IOException
 
 class MainActivity : AppCompatActivity() {
+
+    companion object {
+        // Lido pelo WatchdogService para saber se o player está na tela
+        @Volatile
+        var inForeground = false
+        private var crashRecorderInstalled = false
+    }
 
     private val TAG = "SignagePlayer"
     private var webView: WebView? = null
@@ -45,6 +56,9 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         Log.d(TAG, "App iniciado")
 
+        installCrashRecorder()
+        WatchdogService.start(this)
+
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         hideSystemUI()
 
@@ -60,6 +74,41 @@ class MainActivity : AppCompatActivity() {
         } else {
             showPairingScreen()
         }
+    }
+
+    // Guarda o motivo de um travamento do app para o player enviar ao painel no próximo início
+    private fun installCrashRecorder() {
+        if (crashRecorderInstalled) return
+        crashRecorderInstalled = true
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                getSharedPreferences("diag", Context.MODE_PRIVATE).edit()
+                    .putString("lastCrash", "${throwable.javaClass.name}: ${throwable.message}".take(300))
+                    .putLong("lastCrashAt", System.currentTimeMillis())
+                    .commit()
+            } catch (e: Exception) {
+                Log.w(TAG, "Falha ao registrar travamento", e)
+            }
+            previous?.uncaughtException(thread, throwable)
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun exitReasonName(reason: Int): String = when (reason) {
+        ApplicationExitInfo.REASON_ANR -> "ANR"
+        ApplicationExitInfo.REASON_CRASH -> "CRASH"
+        ApplicationExitInfo.REASON_CRASH_NATIVE -> "CRASH_NATIVE"
+        ApplicationExitInfo.REASON_DEPENDENCY_DIED -> "DEPENDENCY_DIED"
+        ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "EXCESSIVE_RESOURCE_USAGE"
+        ApplicationExitInfo.REASON_EXIT_SELF -> "EXIT_SELF"
+        ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "INITIALIZATION_FAILURE"
+        ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW_MEMORY"
+        ApplicationExitInfo.REASON_PERMISSION_CHANGE -> "PERMISSION_CHANGE"
+        ApplicationExitInfo.REASON_SIGNALED -> "SIGNALED"
+        ApplicationExitInfo.REASON_USER_REQUESTED -> "USER_REQUESTED"
+        ApplicationExitInfo.REASON_USER_STOPPED -> "USER_STOPPED"
+        else -> "OTHER"
     }
 
     private fun showPairingScreen() {
@@ -224,6 +273,34 @@ class MainActivity : AppCompatActivity() {
 
     // Chamado pela página do player
     inner class WebAppInterface {
+        // Como o processo anterior do app terminou (Android 11+) e o último travamento; cada um é informado uma vez só
+        @JavascriptInterface
+        fun getLastExitInfo(): String {
+            val result = JSONObject()
+            try {
+                val prefs = getSharedPreferences("diag", Context.MODE_PRIVATE)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+                    val info = am.getHistoricalProcessExitReasons(packageName, 0, 1).firstOrNull()
+                    if (info != null && info.timestamp > prefs.getLong("reportedExitAt", 0L)) {
+                        result.put("reason", exitReasonName(info.reason))
+                        result.put("description", info.description ?: "")
+                        result.put("at", info.timestamp)
+                        prefs.edit().putLong("reportedExitAt", info.timestamp).apply()
+                    }
+                }
+                val crash = prefs.getString("lastCrash", null)
+                if (crash != null) {
+                    result.put("crash", crash)
+                    result.put("crash_at", prefs.getLong("lastCrashAt", 0L))
+                    prefs.edit().remove("lastCrash").apply()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Falha ao ler motivo da saída anterior", e)
+            }
+            return result.toString()
+        }
+
         // A tela foi excluída no painel: apaga o pareamento e mostra um novo código
         @JavascriptInterface
         fun resetPairing() {
@@ -265,12 +342,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        inForeground = true
         webView?.onResume()
         hideSystemUI()
     }
 
     override fun onPause() {
         super.onPause()
+        inForeground = false
         webView?.onPause()
     }
 
