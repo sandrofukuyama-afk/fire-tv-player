@@ -5,6 +5,8 @@ import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.content.Context
 import android.content.pm.ApplicationInfo
+import android.net.ConnectivityManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -24,6 +26,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.net.Inet4Address
+import java.net.NetworkInterface
 
 class MainActivity : AppCompatActivity() {
 
@@ -273,6 +277,51 @@ class MainActivity : AppCompatActivity() {
 
     // Chamado pela página do player
     inner class WebAppInterface {
+        // Rede em que a TV está: tipo, nome do Wi-Fi, faixa (MHz), sinal (dBm) e IP. O painel mostra no card da tela
+        @Suppress("DEPRECATION")
+        @JavascriptInterface
+        fun getNetworkInfo(): String {
+            val result = JSONObject()
+            try {
+                val cm = applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                val active = cm.activeNetworkInfo
+                if (active == null || !active.isConnected) {
+                    result.put("type", "none")
+                } else if (active.type == ConnectivityManager.TYPE_WIFI) {
+                    result.put("type", "wifi")
+                    val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                    val wi = wm.connectionInfo
+                    if (wi != null) {
+                        // Android 8.1+ esconde o nome sem permissão de localização: nesse caso vem "<unknown ssid>"
+                        val ssid = wi.ssid?.trim('"')
+                        if (!ssid.isNullOrEmpty() && ssid != "<unknown ssid>") result.put("ssid", ssid)
+                        result.put("rssi", wi.rssi)
+                        result.put("link_mbps", wi.linkSpeed)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) result.put("freq_mhz", wi.frequency)
+                    }
+                } else if (active.type == ConnectivityManager.TYPE_ETHERNET) {
+                    result.put("type", "ethernet")
+                } else {
+                    result.put("type", active.typeName?.lowercase() ?: "other")
+                }
+                localIpv4()?.let { result.put("ip", it) }
+            } catch (e: Exception) {
+                Log.w(TAG, "Falha ao ler a rede", e)
+                result.put("type", "unknown")
+            }
+            return result.toString()
+        }
+
+        private fun localIpv4(): String? {
+            return try {
+                NetworkInterface.getNetworkInterfaces().toList()
+                    .filter { it.isUp && !it.isLoopback }
+                    .flatMap { it.inetAddresses.toList() }
+                    .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
+                    ?.hostAddress
+            } catch (e: Exception) { null }
+        }
+
         // Como o processo anterior do app terminou (Android 11+) e o último travamento; cada um é informado uma vez só
         @JavascriptInterface
         fun getLastExitInfo(): String {
